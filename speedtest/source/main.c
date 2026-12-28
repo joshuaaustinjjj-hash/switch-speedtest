@@ -1,169 +1,287 @@
-// Internet Speed Test for Nintendo Switch (libnx homebrew, .nro)
-// Measures ping, jitter, download and upload using Cloudflare's speed test servers.
-// Controls: A = run test, B = cancel a running test, + = quit
+// Internet Speed Test for Nintendo Switch, with a Switch-style interface.
+// Measures ping, jitter, download and upload using speed.cloudflare.com.
+// Controls: A = start, B = cancel, + = exit
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdbool.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <sys/stat.h>
-#include <switch.h>
 #include <curl/curl.h>
+#include "ui.h"
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #define HOST       "speed.cloudflare.com"
 #define PING_URL   "https://" HOST "/__down?bytes=0"
 #define DL_URL     "https://" HOST "/__down?bytes=25000000"
 #define UL_URL     "https://" HOST "/__up"
-#define TEST_SECS  10.0                 // each of download / upload runs this long
+#define TEST_SECS  10.0
 #define PING_COUNT 10
-#define UL_CHUNK   (4 * 1024 * 1024)    // bytes per upload request
+#define UL_CHUNK   (4 * 1024 * 1024)
 
-#define SAVE_DIR   "sdmc:/switch/speedtest"
-#define SAVE_FILE  "sdmc:/switch/speedtest/results.txt"
+#ifdef __SWITCH__
+#define SAVE_DIR  "sdmc:/switch/speedtest"
+#define SAVE_FILE "sdmc:/switch/speedtest/results.txt"
+#else
+#define SAVE_DIR  "speedtest-data"
+#define SAVE_FILE "speedtest-data/results.txt"
+#endif
 
-#define C_RESET  "\x1b[0m"
-#define C_RED    "\x1b[31;1m"
-#define C_GREEN  "\x1b[32;1m"
-#define C_YELLOW "\x1b[33;1m"
-#define C_BLUE   "\x1b[34;1m"
-#define C_PURPLE "\x1b[35;1m"
-#define C_CYAN   "\x1b[36;1m"
-#define C_WHITE  "\x1b[37;1m"
-#define C_GREY   "\x1b[37m"
+typedef enum { PH_READY, PH_PING, PH_DOWN, PH_UP, PH_DONE, PH_STOPPED, PH_ERROR } Phase;
 
-// Screen rows
-#define ROW_PING  9
-#define ROW_DOWN  14
-#define ROW_UP    19
-#define ROW_MSG   26
+static Phase  phase = PH_READY;
+static double pingMs = -1, jitterMs = -1, downMbps = -1, upMbps = -1;
+static double liveValue, shownValue;   // what the gauge is heading to / currently shows
+static char   statusMsg[96];
+static bool   exitApp;
+static CURL  *curl;
+static char   ulBuf[UL_CHUNK];
 
-static char     ulBuf[UL_CHUNK];        // zeros, sent as upload payload
-static PadState pad;
-static CURL    *curl;
+// ---------------------------------------------------------------- connection info
+static char connText[48] = "Checking connection...";
+static int  wifiBars = -1;    // -1 = wired / unknown
+static bool online;
 
-typedef struct {
-    double start, lastDraw;
-    double base;        // bytes finished in earlier requests
-    double current;     // base + bytes of the request in flight
-    bool   upload, cancelled, timeUp;
-    int    row;
-    const char *colour;
-} Xfer;
-
-// ---------- helpers ----------
-static double nowSec(void) {
-    return (double)armGetSystemTick() / (double)armGetSystemTickFreq();
+static void readConnection(void) {
+#ifdef __SWITCH__
+    NifmInternetConnectionType type;
+    u32 strength = 0;
+    NifmInternetConnectionStatus status;
+    if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &strength, &status)) &&
+        status == NifmInternetConnectionStatus_Connected) {
+        online = true;
+        if (type == NifmInternetConnectionType_WiFi) {
+            wifiBars = (int)strength;
+            snprintf(connText, sizeof connText, "Wi-Fi");
+        } else {
+            wifiBars = -1;
+            snprintf(connText, sizeof connText, "Wired connection");
+        }
+    } else {
+        online = false;
+        wifiBars = -1;
+        snprintf(connText, sizeof connText, "Not connected");
+    }
+#else
+    online = true; wifiBars = 3;
+    snprintf(connText, sizeof connText, "Wi-Fi");
+#endif
 }
 
-static void at(int col, int row) { printf("\x1b[%d;%dH", row, col); }
+// ---------------------------------------------------------------- gauge
+static const double ticks[] = { 0, 1, 5, 10, 25, 50, 100, 250, 500, 1000 };
+#define NTICKS (int)(sizeof ticks / sizeof ticks[0])
+#define G_X 410
+#define G_Y 384
+#define G_R 214
+#define G_THICK 26
+#define G_START 135.0f
+#define G_SWEEP 270.0f
 
-static void clearLine(int row) { at(1, row); printf("%79s", ""); }
-
-static void drawBar(int row, double mbps, double secs, const char *colour) {
-    // Bar scale: full width = 500 Mbps
-    const int width = 40;
-    int filled = (int)(mbps / 500.0 * width);
-    if (filled > width) filled = width;
-    if (filled < 0) filled = 0;
-    at(6, row);
-    printf("%s[", C_GREY);
-    printf("%s", colour);
-    for (int i = 0; i < width; i++) putchar(i < filled ? '=' : ' ');
-    printf("%s]  %s%7.1f Mbps" C_GREY "   %4.1fs " C_RESET, C_GREY, C_WHITE, mbps, secs);
+static float gaugeFrac(double v) {
+    if (v <= 0) return 0;
+    for (int i = 1; i < NTICKS; i++) {
+        if (v <= ticks[i]) {
+            double t = (v - ticks[i - 1]) / (ticks[i] - ticks[i - 1]);
+            return (float)((i - 1 + t) / (NTICKS - 1));
+        }
+    }
+    return 1;
 }
 
-static void message(const char *colour, const char *text) {
-    clearLine(ROW_MSG);
-    at(4, ROW_MSG);
-    printf("%s%s" C_RESET, colour, text);
+static void drawAppIcon(void) {
+    // mini gauge inside the header tile
+    ui_arc(54, 47, 11, 16, 135, 405, ui_mix(T.accentText, T.accent, 0.55f));
+    ui_arc(54, 47, 11, 16, 135, 300, T.accentText);
+    ui_circle(54, 47, 3.5f, T.accentText);
 }
 
-// ---------- curl callbacks ----------
-static size_t discardCb(char *ptr, size_t size, size_t nmemb, void *ud) {
-    (void)ptr; (void)ud;
-    return size * nmemb;
+static void drawGauge(void) {
+    float frac = gaugeFrac(shownValue);
+
+    ui_arc(G_X, G_Y, G_R - G_THICK, G_R, G_START, G_START + G_SWEEP, T.dark ? T.panel2 : T.line);
+    if (frac > 0) {
+        SDL_Color c = phase == PH_UP ? ui_rgba(170, 90, 255, 255) : T.accent;
+        float end = G_START + G_SWEEP * frac;
+        ui_arc(G_X, G_Y, G_R - G_THICK, G_R, G_START, end, c);
+        float a = end * (float)M_PI / 180.0f;
+        float rm = G_R - G_THICK / 2.0f;
+        ui_circle(G_X + cosf(a) * rm, G_Y + sinf(a) * rm, G_THICK / 2.0f + 3, T.text);
+    }
+
+    // tick labels
+    for (int i = 0; i < NTICKS; i++) {
+        float a = (G_START + G_SWEEP * i / (NTICKS - 1)) * (float)M_PI / 180.0f;
+        float rl = G_R - G_THICK - 34;
+        ui_text((int)(G_X + cosf(a) * rl), (int)(G_Y + sinf(a) * rl) - 11, 18, T.subtext,
+                ALIGN_CENTER, "%g", ticks[i]);
+    }
+
+    // centre
+    if (phase == PH_READY || phase == PH_STOPPED || phase == PH_ERROR) {
+        ui_circle(G_X, G_Y, 92, T.panel);
+        ui_selection(G_X - 92, G_Y - 92, 184, 184, 92);
+        ui_text(G_X, G_Y - 34, 46, T.text, ALIGN_CENTER, "Start");
+        ui_button_glyph(G_X, G_Y + 34, "A");
+        return;
+    }
+    const char *label = phase == PH_PING ? "PING" : phase == PH_UP ? "UPLOAD"
+                      : phase == PH_DOWN ? "DOWNLOAD" : "DOWNLOAD";
+    if (phase == PH_PING) {
+        ui_text(G_X, G_Y - 86, 22, T.accent, ALIGN_CENTER, "%s", label);
+        ui_text(G_X, G_Y - 54, 84, T.text, ALIGN_CENTER, liveValue > 0 ? "%.0f" : "--", liveValue);
+        ui_text(G_X, G_Y + 46, 26, T.subtext, ALIGN_CENTER, "ms");
+        return;
+    }
+    if (phase >= PH_DONE) label = "DOWNLOAD";
+    ui_text(G_X, G_Y - 86, 22, phase == PH_UP ? ui_rgba(170, 90, 255, 255) : T.accent,
+            ALIGN_CENTER, "%s", label);
+    ui_text(G_X, G_Y - 54, 84, T.text, ALIGN_CENTER,
+            shownValue >= 100 ? "%.0f" : "%.1f", shownValue);
+    ui_text(G_X, G_Y + 46, 26, T.subtext, ALIGN_CENTER, "Mbps");
 }
+
+// ---------------------------------------------------------------- result cards
+#define CARD_X 730
+#define CARD_W 500
+
+static void drawCard(int y, const char *title, SDL_Color dot, double value, const char *fmt,
+                     const char *unit, const char *extra, bool active) {
+    ui_rrect(CARD_X, y, CARD_W, 100, 10, T.panel);
+    if (active) ui_selection(CARD_X, y, CARD_W, 100, 10);
+    ui_circle(CARD_X + 32, y + 30, 7, dot);
+    ui_text(CARD_X + 50, y + 17, 22, T.subtext, ALIGN_LEFT, "%s", title);
+    if (value >= 0) {
+        int w = ui_text(CARD_X + 26, y + 42, 44, T.text, ALIGN_LEFT, fmt, value);
+        ui_text(CARD_X + 32 + w, y + 60, 22, T.subtext, ALIGN_LEFT, "%s", unit);
+    } else {
+        ui_text(CARD_X + 26, y + 42, 44, T.line, ALIGN_LEFT, active ? "..." : "--");
+    }
+    if (extra && extra[0])
+        ui_text(CARD_X + CARD_W - 26, y + 60, 22, T.subtext, ALIGN_RIGHT, "%s", extra);
+}
+
+static void drawWifi(int x, int y) {
+    for (int i = 0; i < 3; i++) {
+        int h = 8 + i * 7;
+        ui_rrect(x + i * 9, y + 22 - h, 6, h, 2, i < wifiBars ? T.text : T.line);
+    }
+}
+
+static void drawInfo(void) {
+    int y = 474;
+    ui_rrect(CARD_X, y, CARD_W, 150, 10, T.panel);
+    if (wifiBars >= 0) drawWifi(CARD_X + 26, y + 20);
+    ui_text(CARD_X + (wifiBars >= 0 ? 64 : 26), y + 20, 22, online ? T.text : ui_rgba(230, 70, 70, 255),
+            ALIGN_LEFT, "%s", connText);
+    ui_text(CARD_X + CARD_W - 26, y + 20, 22, T.subtext, ALIGN_RIGHT, "Server: Cloudflare");
+    ui_fill(CARD_X + 26, y + 60, CARD_W - 52, 1, T.line);
+    SDL_Color c = phase == PH_ERROR ? ui_rgba(230, 70, 70, 255)
+                : phase == PH_DONE ? T.accent : T.subtext;
+    ui_text(CARD_X + 26, y + 84, 22, c, ALIGN_LEFT, "%s", statusMsg);
+}
+
+static void render(void) {
+    // ease the gauge towards the live value
+    shownValue += (liveValue - shownValue) * 0.18;
+    if (fabs(liveValue - shownValue) < 0.05) shownValue = liveValue;
+
+    ui_header("Speed Test", "");
+    drawAppIcon();
+    drawGauge();
+
+    char jit[32] = "";
+    if (jitterMs >= 0) snprintf(jit, sizeof jit, "jitter %.0f ms", jitterMs);
+    drawCard(114, "Ping", ui_rgba(255, 190, 40, 255), pingMs, "%.0f", "ms", jit, phase == PH_PING);
+    drawCard(234, "Download", T.accent, downMbps, downMbps >= 100 ? "%.0f" : "%.1f", "Mbps", "", phase == PH_DOWN);
+    drawCard(354, "Upload", ui_rgba(170, 90, 255, 255), upMbps, upMbps >= 100 ? "%.0f" : "%.1f", "Mbps", "", phase == PH_UP);
+    drawInfo();
+
+    bool running = phase == PH_PING || phase == PH_DOWN || phase == PH_UP;
+    static const char *const idleHints[] = { "A", "Start test", "+", "Exit", NULL };
+    static const char *const runHints[]  = { "B", "Cancel", NULL };
+    ui_footer(running ? runHints : idleHints);
+    ui_present();
+}
+
+// ---------------------------------------------------------------- testing
+static double lastDraw;
+
+// Called often during long work: keeps the screen live and checks for B.
+// Returns false if the test should stop.
+static bool keepAlive(void) {
+    double t = ui_time();
+    if (t - lastDraw < 1.0 / 30) return true;
+    lastDraw = t;
+    if (!ui_frame()) { exitApp = true; return false; }
+    render();
+    return !(ui_down() & BTN_B);
+}
+
+static size_t discardCb(char *p, size_t s, size_t n, void *ud) { (void)p; (void)ud; return s * n; }
+
+typedef struct { double start, base, current; bool upload, timeUp, cancelled; } Xfer;
 
 static int progressCb(void *p, curl_off_t dlt, curl_off_t dln, curl_off_t ult, curl_off_t uln) {
     (void)dlt; (void)ult;
     Xfer *x = p;
-    if (!x) return 0;   // ping requests don't track progress
-
-    double t  = nowSec();
-    double el = t - x->start;
+    if (!x) return keepAlive() ? 0 : 1;
+    double el = ui_time() - x->start;
     x->current = x->base + (double)(x->upload ? uln : dln);
-
-    if (t - x->lastDraw >= 0.1) {
-        x->lastDraw = t;
-        drawBar(x->row + 1, el > 0 ? x->current * 8.0 / el / 1e6 : 0, el, x->colour);
-        consoleUpdate(NULL);
-
-        padUpdate(&pad);
-        if ((padGetButtonsDown(&pad) & HidNpadButton_B) || !appletMainLoop()) {
-            x->cancelled = true;
-            return 1;
-        }
-    }
+    if (el > 0.3) liveValue = x->current * 8.0 / el / 1e6;
+    if (!keepAlive()) { x->cancelled = true; return 1; }
     if (el >= TEST_SECS) { x->timeUp = true; return 1; }
     return 0;
 }
 
-// ---------- tests ----------
-static bool runPing(double *avgMs, double *jitterMs) {
-    at(4, ROW_PING); printf(C_CYAN "PING" C_RESET "      measuring...");
-    consoleUpdate(NULL);
+static void setError(CURLcode r, const char *what) {
+    phase = PH_ERROR;
+    snprintf(statusMsg, sizeof statusMsg, "%s failed: %s", what, curl_easy_strerror(r));
+}
 
+static bool runPing(void) {
+    phase = PH_PING; liveValue = 0; shownValue = 0;
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_URL, PING_URL);
 
     double samples[PING_COUNT];
     int n = 0;
-    // The first request opens the connection (DNS + TLS), so it isn't counted.
-    for (int i = 0; i <= PING_COUNT; i++) {
+    for (int i = 0; i <= PING_COUNT; i++) {   // first request sets up the connection
         CURLcode r = curl_easy_perform(curl);
-        if (r != CURLE_OK) {
-            char err[96];
-            snprintf(err, sizeof(err), "Ping failed: %s", curl_easy_strerror(r));
-            message(C_RED, err);
-            return false;
-        }
+        if (r == CURLE_ABORTED_BY_CALLBACK) return false;
+        if (r != CURLE_OK) { setError(r, "Ping"); return false; }
         double total = 0;
         curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &total);
-        if (i > 0) samples[n++] = total * 1000.0;
-
-        padUpdate(&pad);
-        if (padGetButtonsDown(&pad) & HidNpadButton_B) return false;
+        if (i > 0) {
+            samples[n++] = total * 1000.0;
+            double sum = 0;
+            for (int k = 0; k < n; k++) sum += samples[k];
+            liveValue = sum / n;
+        }
+        lastDraw = 0;
+        if (!keepAlive()) return false;
     }
-
     double sum = 0, jit = 0;
     for (int i = 0; i < n; i++) sum += samples[i];
-    for (int i = 1; i < n; i++) jit += abs((int)(samples[i] - samples[i - 1]));
-    *avgMs = sum / n;
-    *jitterMs = n > 1 ? jit / (n - 1) : 0;
-
-    clearLine(ROW_PING);
-    at(4, ROW_PING);
-    printf(C_CYAN "PING" C_RESET "      " C_WHITE "%.0f ms" C_GREY "    jitter %.0f ms" C_RESET,
-           *avgMs, *jitterMs);
+    for (int i = 1; i < n; i++) jit += fabs(samples[i] - samples[i - 1]);
+    pingMs = sum / n;
+    jitterMs = n > 1 ? jit / (n - 1) : 0;
     return true;
 }
 
-static bool runTransfer(bool upload, double *mbps) {
+static bool runTransfer(bool upload) {
+    phase = upload ? PH_UP : PH_DOWN;
+    liveValue = 0; shownValue = 0;
     Xfer x = {0};
     x.upload = upload;
-    x.row    = upload ? ROW_UP : ROW_DOWN;
-    x.colour = upload ? C_PURPLE : C_BLUE;
-
-    at(4, x.row);
-    printf("%s%s" C_RESET, x.colour, upload ? "UPLOAD" : "DOWNLOAD");
-    consoleUpdate(NULL);
-
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &x);
-    x.start = x.lastDraw = nowSec();
+    x.start = ui_time();
 
-    // Keep sending requests back to back until TEST_SECS have passed.
     while (!x.timeUp && !x.cancelled) {
         if (upload) {
             curl_easy_setopt(curl, CURLOPT_URL, UL_URL);
@@ -173,143 +291,119 @@ static bool runTransfer(bool upload, double *mbps) {
             curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
             curl_easy_setopt(curl, CURLOPT_URL, DL_URL);
         }
-
         CURLcode r = curl_easy_perform(curl);
         if (r == CURLE_ABORTED_BY_CALLBACK) break;
-        if (r != CURLE_OK) {
-            char err[96];
-            snprintf(err, sizeof(err), "%s failed: %s", upload ? "Upload" : "Download",
-                     curl_easy_strerror(r));
-            message(C_RED, err);
-            return false;
-        }
+        if (r != CURLE_OK) { setError(r, upload ? "Upload" : "Download"); return false; }
         curl_off_t sz = 0;
         curl_easy_getinfo(curl, upload ? CURLINFO_SIZE_UPLOAD_T : CURLINFO_SIZE_DOWNLOAD_T, &sz);
         x.base += (double)sz;
         x.current = x.base;
     }
     if (x.cancelled) return false;
-
-    double el = nowSec() - x.start;
-    *mbps = el > 0 ? x.current * 8.0 / el / 1e6 : 0;
-    drawBar(x.row + 1, *mbps, el, x.colour);
-    at(4, x.row);
-    printf("%s%s" C_RESET "  %s%.1f Mbps" C_RESET "      ", x.colour,
-           upload ? "UPLOAD  " : "DOWNLOAD", C_WHITE, *mbps);
+    double el = ui_time() - x.start;
+    double mbps = el > 0 ? x.current * 8.0 / el / 1e6 : 0;
+    if (upload) upMbps = mbps; else downMbps = mbps;
     return true;
 }
 
-static void saveResult(double ping, double jitter, double down, double up) {
+static const char *verdict(void) {
+    if (downMbps >= 50 && pingMs < 40) return "Excellent - great for online play";
+    if (downMbps >= 15 && pingMs < 80) return "Good - fine for online play";
+    if (downMbps >= 5)                 return "OK - online play may lag";
+    return "Slow - try moving closer to your router";
+}
+
+static void saveResult(void) {
     mkdir(SAVE_DIR, 0777);
     FILE *f = fopen(SAVE_FILE, "a");
     if (!f) return;
     time_t t = time(NULL);
-    struct tm *tm = localtime(&t);
     char date[32];
-    strftime(date, sizeof(date), "%Y-%m-%d %H:%M", tm);
+    strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
     fprintf(f, "%s  ping %.0f ms  jitter %.0f ms  down %.1f Mbps  up %.1f Mbps\n",
-            date, ping, jitter, down, up);
+            date, pingMs, jitterMs, downMbps, upMbps);
     fclose(f);
 }
 
-static const char *verdict(double ping, double down) {
-    if (down >= 50 && ping < 40) return "Excellent - great for online play and big downloads";
-    if (down >= 15 && ping < 80) return "Good - fine for online play";
-    if (down >= 5)               return "OK - downloads will be slow, online play may lag";
-    return "Poor - try moving closer to your router";
-}
-
-// ---------- screens ----------
-static void drawHeader(void) {
-    consoleClear();
-    at(1, 1);
-    printf(C_CYAN "  ===========================================================================" C_RESET);
-    at(1, 2);
-    printf(C_WHITE "                          SWITCH  INTERNET  SPEED TEST" C_RESET);
-    at(1, 3);
-    printf(C_CYAN "  ===========================================================================" C_RESET);
-
-    NifmInternetConnectionType type;
-    u32 strength = 0;
-    NifmInternetConnectionStatus status;
-    at(4, 5);
-    if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &strength, &status)) &&
-        status == NifmInternetConnectionStatus_Connected) {
-        if (type == NifmInternetConnectionType_WiFi) {
-            printf(C_GREY "Connection: " C_GREEN "Wi-Fi " C_WHITE);
-            for (u32 i = 0; i < 3; i++) printf(i < strength ? "|" : C_GREY "." C_WHITE);
-        } else {
-            printf(C_GREY "Connection: " C_GREEN "Wired (LAN)");
-        }
-    } else {
-        printf(C_GREY "Connection: " C_RED "Not connected to the internet");
+static void runTest(void) {
+    readConnection();
+    if (!online) {
+        phase = PH_ERROR;
+        snprintf(statusMsg, sizeof statusMsg, "Connect to the internet first.");
+        return;
     }
-    printf(C_GREY "      Server: " C_WHITE HOST C_RESET);
+    pingMs = jitterMs = downMbps = upMbps = -1;
+    snprintf(statusMsg, sizeof statusMsg, "Testing... stay close to your router.");
+    lastDraw = 0;
 
-    at(1, 45);
-    printf(C_GREY "  A: start test     B: cancel     +: quit       Results saved to /switch/speedtest/" C_RESET);
+    bool ok = runPing() && runTransfer(false) && runTransfer(true);
+    if (exitApp) return;
+    if (ok) {
+        phase = PH_DONE;
+        liveValue = downMbps;
+        snprintf(statusMsg, sizeof statusMsg, "%s", verdict());
+        saveResult();
+    } else if (phase != PH_ERROR) {
+        phase = PH_STOPPED;
+        liveValue = 0;
+        snprintf(statusMsg, sizeof statusMsg, "Test cancelled. Press A to try again.");
+    }
 }
 
-static void runFullTest(void) {
-    drawHeader();
-    message(C_YELLOW, "Testing... keep the Switch still and close to your router.");
-    consoleUpdate(NULL);
-
-    double ping = 0, jitter = 0, down = 0, up = 0;
-    if (!runPing(&ping, &jitter)) goto stopped;
-    consoleUpdate(NULL);
-    if (!runTransfer(false, &down)) goto stopped;
-    consoleUpdate(NULL);
-    if (!runTransfer(true, &up)) goto stopped;
-
-    saveResult(ping, jitter, down, up);
-    message(C_GREEN, verdict(ping, down));
-    at(4, ROW_MSG + 2);
-    printf(C_GREY "Press A to test again." C_RESET);
-    return;
-
-stopped:
-    at(4, ROW_MSG + 2);
-    printf(C_GREY "Test stopped. Press A to try again." C_RESET);
+// Desktop preview only: ST_DEMO=running|done shows sample results.
+static void demoState(void) {
+#ifndef __SWITCH__
+    const char *d = getenv("ST_DEMO");
+    if (!d) return;
+    if (!strcmp(d, "running")) {
+        phase = PH_DOWN; pingMs = 18; jitterMs = 3; liveValue = shownValue = 187.4;
+        snprintf(statusMsg, sizeof statusMsg, "Testing... stay close to your router.");
+    } else if (!strcmp(d, "done")) {
+        phase = PH_DONE; pingMs = 18; jitterMs = 3; downMbps = 214.6; upMbps = 48.2;
+        liveValue = shownValue = downMbps;
+        snprintf(statusMsg, sizeof statusMsg, "%s", verdict());
+    }
+#endif
 }
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
-    consoleInit(NULL);
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&pad);
-
+#ifdef __SWITCH__
     socketInitializeDefault();
     nifmInitialize(NifmServiceType_User);
+#endif
+    if (!ui_init("Speed Test")) return 1;
     curl_global_init(CURL_GLOBAL_ALL);
-
     curl = curl_easy_init();
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSpeedTest/1.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSpeedTest/2.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardCb);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progressCb);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    // The Switch homebrew environment has no CA certificate store, so certificate
-    // checks are turned off. Only zeros are sent, so nothing private is exposed.
+    // No CA certificate store in Switch homebrew; only zeros are uploaded.
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
-    drawHeader();
-    message(C_WHITE, "Press A to start the speed test.");
+    readConnection();
+    snprintf(statusMsg, sizeof statusMsg, "Press A to start the test.");
+    demoState();
 
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        u64 down = padGetButtonsDown(&pad);
-        if (down & HidNpadButton_Plus) break;
-        if (down & HidNpadButton_A) runFullTest();
-        consoleUpdate(NULL);
+    double lastConn = ui_time();
+    while (!exitApp && ui_frame()) {
+        uint32_t down = ui_down();
+        if (down & BTN_PLUS) break;
+        if (down & BTN_A) runTest();
+        if (ui_time() - lastConn > 2) { readConnection(); lastConn = ui_time(); }
+        render();
     }
 
     curl_easy_cleanup(curl);
     curl_global_cleanup();
+    ui_quit();
+#ifdef __SWITCH__
     nifmExit();
     socketExit();
-    consoleExit(NULL);
+#endif
     return 0;
 }

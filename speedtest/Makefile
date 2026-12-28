@@ -12,13 +12,13 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE   := Speed Test
 APP_AUTHOR  := Homebrew
-APP_VERSION := 1.0.0
+APP_VERSION := 2.0.0
 
 TARGET   := speedtest
 BUILD    := build
-SOURCES  := source
+SOURCES  := source ../common
 DATA     := data
-INCLUDES := include
+INCLUDES := include ../common
 ICON     := icon.jpg
 
 #---------------------------------------------------------------------------------
@@ -32,8 +32,12 @@ CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-# Needs: sudo dkp-pacman -S switch-curl
-LIBS     := -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
+# Libraries come from devkitPro portlibs:
+#   sudo dkp-pacman -S switch-sdl2 switch-sdl2_ttf switch-curl
+PKGCONF  := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
+PKGS     := SDL2_ttf sdl2 libcurl
+CFLAGS   += $(shell $(PKGCONF) --cflags $(PKGS))
+LIBS     := $(shell $(PKGCONF) --libs $(PKGS)) -lnx
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
 #---------------------------------------------------------------------------------
